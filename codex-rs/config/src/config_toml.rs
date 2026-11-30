@@ -534,11 +534,13 @@ pub struct ConfigToml {
     /// Restricts model and HTTP connections to one IP family (`"ipv4"` or `"ipv6"`), for
     /// networks where the other family drops long-lived connections. Unset uses the system's
     /// address order. Hosts without an address in that family still connect. Fork-only.
+    #[schemars(skip)]
     pub ip_family: Option<IpFamilyToml>,
 
     /// Maximum silence in milliseconds before the Responses WebSocket keepalive fails the
     /// connection. Any inbound frame, including Pong, resets this timeout. Defaults to 60000.
-    /// A custom provider's setting takes precedence. Must be positive. Fork-only.
+    /// Must be positive. Fork-only.
+    #[schemars(skip)]
     pub websocket_keepalive_timeout_ms: Option<NonZeroU64>,
 
     /// Legacy fallback for `tui.disable_paste_burst`. Prefer the setting under `[tui]`.
@@ -608,7 +610,7 @@ pub struct AutoReviewToml {
     pub conversation_history_max_output_tokens: Option<NonZeroUsize>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum IpFamilyToml {
     Ipv4,

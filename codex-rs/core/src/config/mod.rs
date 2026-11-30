@@ -4066,11 +4066,6 @@ impl Config {
         let mut model_providers =
             merge_configured_model_providers(built_in_model_providers(openai_base_url), cfg.model_providers)
                 .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?;
-        for provider in model_providers.values_mut() {
-            provider.websocket_keepalive_timeout_ms = provider
-                .websocket_keepalive_timeout_ms
-                .or(cfg.websocket_keepalive_timeout_ms);
-        }
 
         if let Some(provider) = model_providers.get_mut(GCP_PROVIDER_ID) {
             apply_default_gcp_auth(provider, &resolved_cwd);
@@ -4354,6 +4349,11 @@ impl Config {
             Some(codex_config::config_toml::IpFamilyToml::Ipv4) => codex_http_client::IpFamily::Ipv4,
             Some(codex_config::config_toml::IpFamilyToml::Ipv6) => codex_http_client::IpFamily::Ipv6,
         });
+        {
+            #[cfg(test)]
+            let _keepalive_test_guard = tests::read_keepalive_lock_if_outside_test().await;
+            codex_api::set_websocket_keepalive_timeout_ms(cfg.websocket_keepalive_timeout_ms);
+        }
         let model_catalog = load_model_catalog(cfg.model_catalog_json.clone())?;
 
         let log_dir = cfg

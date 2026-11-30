@@ -217,44 +217,72 @@ async fn derive_legacy_sandbox_policy_for_test(
         })
 }
 
-#[tokio::test]
-async fn load_config_applies_websocket_keepalive_timeout() -> std::io::Result<()> {
-    for (text, expected_ms) in [
-        ("", None),
-        ("websocket_keepalive_timeout_ms = 90000", Some(90_000)),
-        (
-            r#"model_provider = "custom"
-websocket_keepalive_timeout_ms = 90000
-[model_providers.custom]
-name = "Custom"
-websocket_keepalive_timeout_ms = 120000
-"#,
-            Some(120_000),
-        ),
-    ] {
-        let codex_home = tempdir()?;
-        let config = Config::load_from_base_config_with_overrides(
-            toml::from_str(text).expect("keepalive config should parse"),
-            ConfigOverrides::default(),
-            codex_home.abs(),
-        )
-        .await?;
-        assert_eq!(
-            config.model_provider.websocket_keepalive_timeout(),
-            expected_ms.map(Duration::from_millis),
-        );
+tokio::task_local! {
+    static IN_KEEPALIVE_TEST: bool;
+}
+
+static KEEPALIVE_TEST_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+pub(super) async fn read_keepalive_lock_if_outside_test()
+-> Option<tokio::sync::RwLockReadGuard<'static, ()>> {
+    if IN_KEEPALIVE_TEST
+        .try_with(|&active| active)
+        .unwrap_or(false)
+    {
+        None
+    } else {
+        Some(KEEPALIVE_TEST_LOCK.read().await)
     }
-    Ok(())
+}
+
+struct KeepaliveTestGuard {
+    _lock: tokio::sync::RwLockWriteGuard<'static, ()>,
+}
+
+impl KeepaliveTestGuard {
+    async fn acquire() -> Self {
+        Self {
+            _lock: KEEPALIVE_TEST_LOCK.write().await,
+        }
+    }
+}
+
+impl Drop for KeepaliveTestGuard {
+    fn drop(&mut self) {
+        codex_api::set_websocket_keepalive_timeout_ms(/*timeout_ms*/ None);
+    }
+}
+
+#[tokio::test]
+async fn load_config_applies_and_resets_websocket_keepalive_timeout() -> std::io::Result<()> {
+    let _guard = KeepaliveTestGuard::acquire().await;
+    IN_KEEPALIVE_TEST
+        .scope(true, async {
+            for (text, expected_ms) in [
+                ("", 60_000),
+                ("websocket_keepalive_timeout_ms = 90000", 90_000),
+                ("", 60_000),
+            ] {
+                let codex_home = tempdir()?;
+                let _config = Config::load_from_base_config_with_overrides(
+                    toml::from_str(text).expect("keepalive config should parse"),
+                    ConfigOverrides::default(),
+                    codex_home.abs(),
+                )
+                .await?;
+                assert_eq!(
+                    codex_api::websocket_keepalive_timeout(),
+                    Duration::from_millis(expected_ms),
+                );
+            }
+            Ok(())
+        })
+        .await
 }
 
 #[test]
 fn websocket_keepalive_timeout_rejects_zero() {
-    for text in [
-        "websocket_keepalive_timeout_ms = 0",
-        "[model_providers.custom]\nname = 'Custom'\nwebsocket_keepalive_timeout_ms = 0",
-    ] {
-        assert!(toml::from_str::<ConfigToml>(text).is_err());
-    }
+    assert!(toml::from_str::<ConfigToml>("websocket_keepalive_timeout_ms = 0").is_err());
 }
 
 #[tokio::test]

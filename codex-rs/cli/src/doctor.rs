@@ -2413,8 +2413,7 @@ async fn websocket_reachability_check(
         OPENAI_BETA_HEADER,
         HeaderValue::from_static(RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE),
     );
-    let client = ResponsesWebsocketClient::new(api_provider, setup.api_auth)
-        .with_keepalive_timeout(provider.websocket_keepalive_timeout());
+    let client = ResponsesWebsocketClient::new(api_provider, setup.api_auth);
     let http_client_factory = setup.http_client_factory;
     match tokio::time::timeout(
         provider.websocket_connect_timeout(),

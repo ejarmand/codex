@@ -33,8 +33,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::map::Map as JsonMap;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
@@ -70,9 +73,23 @@ struct WsStream {
 /// some networks a websocket that carries no traffic for a few seconds stops
 /// delivering data without ever erroring. Pinging keeps it flowing.
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-/// Default maximum silence, including Pong replies, before failing the socket.
-/// Providers may override it to tolerate slower replies during long reasoning turns.
-const DEFAULT_WS_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default maximum silence in milliseconds, including Pong replies, before
+/// failing the socket.
+const DEFAULT_WS_KEEPALIVE_TIMEOUT_MS: u64 = 60_000;
+
+static WS_KEEPALIVE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_WS_KEEPALIVE_TIMEOUT_MS);
+
+/// Sets the maximum silence in milliseconds tolerated by the Responses WebSocket
+/// keepalive watchdog. Passing `None` resets it to the 60s default.
+pub fn set_websocket_keepalive_timeout_ms(timeout_ms: Option<NonZeroU64>) {
+    let ms = timeout_ms.map_or(DEFAULT_WS_KEEPALIVE_TIMEOUT_MS, NonZeroU64::get);
+    WS_KEEPALIVE_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+/// Returns the current Responses WebSocket keepalive timeout.
+pub fn websocket_keepalive_timeout() -> Duration {
+    Duration::from_millis(WS_KEEPALIVE_TIMEOUT_MS.load(Ordering::Relaxed))
+}
 
 enum WsCommand {
     Send {
@@ -112,7 +129,7 @@ async fn send_message(
 }
 
 impl WsStream {
-    fn new(inner: WebSocketConnection, keepalive_timeout: Duration) -> Self {
+    fn new(inner: WebSocketConnection) -> Self {
         let routing_affinity = inner.routing_affinity().cloned();
         let (tx_command, mut rx_command) = mpsc::channel::<WsCommand>(32);
         let (tx_message, rx_message) = mpsc::unbounded_channel::<Result<Message, WsError>>();
@@ -128,7 +145,7 @@ impl WsStream {
             loop {
                 tokio::select! {
                     _ = keepalive.tick() => {
-                        if last_inbound.elapsed() >= keepalive_timeout {
+                        if last_inbound.elapsed() >= websocket_keepalive_timeout() {
                             let _ = tx_message.send(Err(WsError::Io(std::io::Error::new(
                                 std::io::ErrorKind::TimedOut,
                                 "websocket keepalive timeout: no frames from server",
@@ -484,23 +501,12 @@ mod connector;
 pub struct ResponsesWebsocketClient {
     provider: Provider,
     auth: SharedAuthProvider,
-    keepalive_timeout: Duration,
 }
 
 impl ResponsesWebsocketClient {
     /// Creates a Responses WebSocket client for an already-resolved provider and auth source.
     pub fn new(provider: Provider, auth: SharedAuthProvider) -> Self {
-        Self {
-            provider,
-            auth,
-            keepalive_timeout: DEFAULT_WS_KEEPALIVE_TIMEOUT,
-        }
-    }
-
-    /// Overrides the maximum silence tolerated by the client ping watchdog.
-    pub fn with_keepalive_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.keepalive_timeout = timeout.unwrap_or(DEFAULT_WS_KEEPALIVE_TIMEOUT);
-        self
+        Self { provider, auth }
     }
 
     pub async fn connect(
@@ -566,7 +572,6 @@ impl ResponsesWebsocketClient {
             headers,
             &connector,
             /*turn_state*/ None,
-            self.keepalive_timeout,
         )
         .await?;
         let status = response.status();
@@ -645,7 +650,6 @@ async fn connect_websocket(
     headers: HeaderMap,
     connector: &WebSocketConnector,
     turn_state: Option<Arc<OnceLock<String>>>,
-    keepalive_timeout: Duration,
 ) -> Result<(WsStream, Response, bool, Option<String>), ResponsesWebsocketProbeError> {
     info!("connecting to Responses WebSocket");
 
@@ -704,7 +708,7 @@ async fn connect_websocket(
         let _ = turn_state.set(header_value.to_string());
     }
     Ok((
-        WsStream::new(stream, keepalive_timeout),
+        WsStream::new(stream),
         response,
         reasoning_included,
         server_model,
@@ -1179,6 +1183,16 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    static KEEPALIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct KeepaliveTimeoutResetGuard;
+
+    impl Drop for KeepaliveTimeoutResetGuard {
+        fn drop(&mut self) {
+            set_websocket_keepalive_timeout_ms(/*timeout_ms*/ None);
+        }
+    }
+
     struct KeepaliveTestAuth;
 
     impl crate::auth::AuthProvider for KeepaliveTestAuth {
@@ -1187,7 +1201,10 @@ mod tests {
         }
     }
 
-    async fn assert_keepalive_timeout(timeout: Option<Duration>, expected_seconds: u64) {
+    async fn assert_keepalive_timeout(timeout_ms: Option<NonZeroU64>, expected_seconds: u64) {
+        let _lock = KEEPALIVE_TEST_LOCK.lock().await;
+        let _reset = KeepaliveTimeoutResetGuard;
+        set_websocket_keepalive_timeout_ms(timeout_ms);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock websocket");
@@ -1206,8 +1223,7 @@ mod tests {
             },
             stream_idle_timeout: Duration::from_secs(300),
         };
-        let client = ResponsesWebsocketClient::new(provider, Arc::new(KeepaliveTestAuth))
-            .with_keepalive_timeout(timeout);
+        let client = ResponsesWebsocketClient::new(provider, Arc::new(KeepaliveTestAuth));
         let factory =
             HttpClientFactory::new(codex_http_client::OutboundProxyPolicy::ReqwestDefault);
         let connect = client.connect(
@@ -1259,12 +1275,12 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_keepalive_defaults_to_one_minute() {
-        assert_keepalive_timeout(/*timeout*/ None, /*expected_seconds*/ 60).await;
+        assert_keepalive_timeout(/*timeout_ms*/ None, /*expected_seconds*/ 60).await;
     }
 
     #[tokio::test]
     async fn websocket_keepalive_uses_configured_timeout() {
-        assert_keepalive_timeout(Some(Duration::from_secs(20)), /*expected_seconds*/ 20).await;
+        assert_keepalive_timeout(NonZeroU64::new(20_000), /*expected_seconds*/ 20).await;
     }
 
     #[test]

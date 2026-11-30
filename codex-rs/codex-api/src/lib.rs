@@ -82,6 +82,8 @@ pub use crate::endpoint::ResponsesWebsocketProbe;
 pub use crate::endpoint::ResponsesWebsocketProbeError;
 pub use crate::endpoint::ResponsesWebsocketProbeFailureStage;
 pub use crate::endpoint::SearchClient;
+pub use crate::endpoint::responses_websocket::set_websocket_keepalive_timeout_ms;
+pub use crate::endpoint::responses_websocket::websocket_keepalive_timeout;
 pub use crate::endpoint::session_update_session_json;
 pub use crate::error::ApiError;
 pub use crate::files::HostedFileUploadContext;

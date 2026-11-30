@@ -2709,13 +2709,6 @@
       },
       "type": "object"
     },
-    "IpFamilyToml": {
-      "enum": [
-        "ipv4",
-        "ipv6"
-      ],
-      "type": "string"
-    },
     "KeybindingsSpec": {
       "anyOf": [
         {
@@ -3324,12 +3317,6 @@
           "description": "Maximum time (in milliseconds) to wait for a websocket connection attempt before treating it as failed.",
           "format": "uint64",
           "minimum": 0.0,
-          "type": "integer"
-        },
-        "websocket_keepalive_timeout_ms": {
-          "description": "Maximum silence in milliseconds before the Responses WebSocket keepalive fails the connection. Inherits the top-level setting, otherwise defaults to 60000. Must be positive.",
-          "format": "uint64",
-          "minimum": 1.0,
           "type": "integer"
         },
         "wire_api": {
@@ -8673,14 +8660,6 @@
       "description": "System instructions.",
       "type": "string"
     },
-    "ip_family": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/IpFamilyToml"
-        }
-      ],
-      "description": "Restricts model and HTTP connections to one IP family (`\"ipv4\"` or `\"ipv6\"`), for networks where the other family drops long-lived connections. Unset uses the system's address order. Hosts without an address in that family still connect. Fork-only."
-    },
     "log_dir": {
       "allOf": [
         {
@@ -9051,12 +9030,6 @@
         }
       ],
       "description": "Controls the web search tool mode: disabled, cached, indexed, or live."
-    },
-    "websocket_keepalive_timeout_ms": {
-      "description": "Maximum silence in milliseconds before the Responses WebSocket keepalive fails the connection. Any inbound frame, including Pong, resets this timeout. Defaults to 60000. A custom provider's setting takes precedence. Must be positive. Fork-only.",
-      "format": "uint64",
-      "minimum": 1.0,
-      "type": "integer"
     },
     "windows": {
       "allOf": [

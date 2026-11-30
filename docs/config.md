@@ -14,8 +14,8 @@ Set this near the top of `~/.codex/config.toml`, before any table headers:
 websocket_keepalive_timeout_ms = 60000
 ```
 
-The default is one minute. This setting works with the built-in OpenAI provider.
-A custom provider can override it under `[model_providers.<id>]`. Values must be
+The default is one minute. This top-level setting applies to all Responses
+WebSocket connections, including the built-in OpenAI provider. Values must be
 positive. Client pings still run every ten seconds, and any inbound frame,
 including Pong, resets the keepalive timeout. The watchdog checks the deadline
 on each ping tick, so failure can occur up to ten seconds after the threshold.
