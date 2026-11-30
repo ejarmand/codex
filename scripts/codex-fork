@@ -365,7 +365,7 @@ prepare_branch() {
     if ! git -C "$REPO" diff --quiet || ! git -C "$REPO" diff --cached --quiet; then
       die "$REPO has uncommitted changes; clean them before resetting $BRANCH to origin/$BRANCH"
     fi
-    git -C "$REPO" reset -q --hard "origin/$BRANCH" ||
+    git -C "$REPO" checkout -q -B "$BRANCH" "origin/$BRANCH" ||
       die "couldn't reset $BRANCH to origin/$BRANCH"
   fi
   rebase_onto "$version"

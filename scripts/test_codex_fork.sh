@@ -260,6 +260,37 @@ test_prepare_branch_origin_newer_with_dirty_worktree_fails() {
   assert_eq "dirty edit" "$(cat "$WORK_DIR/keep.txt")" "dirty edit must not be wiped"
 }
 
+test_prepare_branch_origin_newer_with_untracked_collision_fails() {
+  local dir="$TMP_ROOT/origin-newer-untracked-collision"
+  setup_repos "$dir"
+
+  # Origin on rust-v0.170.0 tracks notes.txt; local has an untracked notes.txt.
+  local other="$dir/other-notes"
+  git init -q -b ws-keepalive "$other"
+  git -C "$other" remote add upstream "file://$UPSTREAM_DIR"
+  git -C "$other" remote add origin "file://$ORIGIN_DIR"
+  git -C "$other" fetch -q --depth 1 upstream tag "rust-v0.170.0"
+  git -C "$other" checkout -q -B ws-keepalive "rust-v0.170.0"
+  printf 'origin notes\n' >"$other/notes.txt"
+  git -C "$other" add notes.txt
+  git -C "$other" commit -q -m "Track notes.txt on origin"
+  git -C "$other" push -q --force origin ws-keepalive
+
+  printf 'local untracked notes\n' >"$WORK_DIR/notes.txt"
+  local local_head
+  local_head=$(git -C "$WORK_DIR" rev-parse ws-keepalive)
+
+  # shellcheck source=/dev/null
+  source "$CODEX_FORK"
+  REPO="$WORK_DIR"
+  if (prepare_branch "0.170.0") 2>/dev/null; then
+    echo "expected prepare_branch to fail when untracked file would be overwritten" >&2
+    return 1
+  fi
+  assert_eq "$local_head" "$(git -C "$WORK_DIR" rev-parse ws-keepalive)" "HEAD must stay on local commit"
+  assert_eq "local untracked notes" "$(cat "$WORK_DIR/notes.txt")" "untracked file must not be overwritten"
+}
+
 test_prepare_branch_missing_base_tag_fails() {
   local dir="$TMP_ROOT/missing-tag"
   setup_repos "$dir"
@@ -371,6 +402,7 @@ run_test test_prepare_branch_origin_newer_than_local_resets_when_synced
 run_test test_prepare_branch_origin_newer_after_manual_fetch_uses_reflog
 run_test test_prepare_branch_origin_newer_with_unpushed_local_commits_fails
 run_test test_prepare_branch_origin_newer_with_dirty_worktree_fails
+run_test test_prepare_branch_origin_newer_with_untracked_collision_fails
 run_test test_prepare_branch_missing_base_tag_fails
 run_test test_rebase_onto_squashes_superseded_commits_avoiding_ghost_conflict
 run_test test_rebase_onto_single_commit_cherry_picks_directly
