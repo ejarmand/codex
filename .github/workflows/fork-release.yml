@@ -26,6 +26,9 @@ jobs:
       # The binary gets stripped anyway; skipping debug info saves disk and time.
       CARGO_PROFILE_RELEASE_DEBUG: "none"
       CARGO_INCREMENTAL: "0"
+      # ThinLTO adds 20-50+ min and heavy RAM pressure on the 16 GB runner.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
