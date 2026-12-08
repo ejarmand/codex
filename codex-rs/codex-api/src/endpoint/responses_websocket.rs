@@ -37,8 +37,11 @@ use serde_json::Value;
 use serde_json::map::Map as JsonMap;
 use std::future::Future;
 use std::future::poll_fn;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::task::ready;
@@ -81,6 +84,28 @@ struct WsStream {
 struct WsRequestText {
     text: Utf8Bytes,
     private: bool,
+}
+
+/// Client ping cadence. The server goes quiet while the model reasons, and on
+/// some networks a websocket that carries no traffic for a few seconds stops
+/// delivering data without ever erroring. Pinging keeps it flowing.
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Default maximum silence in milliseconds, including Pong replies, before
+/// failing the socket.
+const DEFAULT_WS_KEEPALIVE_TIMEOUT_MS: u64 = 60_000;
+
+static WS_KEEPALIVE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_WS_KEEPALIVE_TIMEOUT_MS);
+
+/// Sets the maximum silence in milliseconds tolerated by the Responses WebSocket
+/// keepalive watchdog. Passing `None` resets it to the 60s default.
+pub fn set_websocket_keepalive_timeout_ms(timeout_ms: Option<NonZeroU64>) {
+    let ms = timeout_ms.map_or(DEFAULT_WS_KEEPALIVE_TIMEOUT_MS, NonZeroU64::get);
+    WS_KEEPALIVE_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+/// Returns the current Responses WebSocket keepalive timeout.
+pub fn websocket_keepalive_timeout() -> Duration {
+    Duration::from_millis(WS_KEEPALIVE_TIMEOUT_MS.load(Ordering::Relaxed))
 }
 
 struct WsCommand {
@@ -151,6 +176,7 @@ struct WsPump<S> {
     messages: mpsc::UnboundedSender<Result<Message, WsError>>,
     read_budget: Option<usize>,
     queued_pongs: usize,
+    last_inbound: Instant,
 }
 
 impl<S> WsPump<S>
@@ -163,6 +189,7 @@ where
             messages,
             read_budget: None,
             queued_pongs: 0,
+            last_inbound: Instant::now(),
         }
     }
 
@@ -188,6 +215,7 @@ where
             let Some(message) = ready!(next).transpose()? else {
                 return Poll::Ready(Err(WsError::ConnectionClosed));
             };
+            self.last_inbound = Instant::now();
             if let Some(budget) = &mut self.read_budget
                 && (recovering || !matches!(message, Message::Ping(_) | Message::Pong(_)))
             {
@@ -295,32 +323,96 @@ where
         WsSendOutcome::Flushed
     }
 
+    async fn send_ping(&mut self) -> Result<(), WsError> {
+        let mut ping = Some(Message::Ping(Default::default()));
+        self.drive(|socket, cx| {
+            if ping.is_some() {
+                ready!(socket.poll_ready_unpin(cx))?;
+            }
+            if let Some(ping) = ping.take() {
+                socket.start_send_unpin(ping)?;
+            }
+            socket.poll_flush_unpin(cx)
+        })
+        .await?;
+        self.queued_pongs = 0;
+        Ok(())
+    }
+
     async fn run(mut self, mut commands: mpsc::Receiver<WsCommand>) {
+        enum IdleEvent {
+            Command(Option<WsCommand>),
+            KeepaliveTick,
+        }
+
+        let mut keepalive = tokio::time::interval_at(
+            Instant::now() + WS_KEEPALIVE_INTERVAL,
+            WS_KEEPALIVE_INTERVAL,
+        );
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
-            let command = self.drive(|_, cx| commands.poll_recv(cx).map(Ok)).await;
-            let WsCommand {
-                request,
-                deadline,
-                tx_result,
-            } = match command {
-                Ok(Some(command)) => command,
-                Ok(None) | Err(WsError::ConnectionClosed) => break,
+            let event = poll_fn(|cx| {
+                if let Poll::Ready(command) = commands.poll_recv(cx) {
+                    return Poll::Ready(Ok(IdleEvent::Command(command)));
+                }
+                let _ = self.poll_incoming(cx, /*recovering*/ false)?;
+                if keepalive.poll_tick(cx).is_ready() {
+                    return Poll::Ready(Ok(IdleEvent::KeepaliveTick));
+                }
+                Poll::Pending
+            })
+            .await;
+            match event {
+                Ok(IdleEvent::Command(Some(WsCommand {
+                    request,
+                    deadline,
+                    tx_result,
+                }))) => {
+                    let send = self.send_frames(request.text, deadline);
+                    // Tungstenite traces frame payloads from inside this future.
+                    let outcome = if request.private {
+                        send.with_subscriber(tracing::Dispatch::none()).await
+                    } else {
+                        send.await
+                    };
+                    let flushed = matches!(outcome, WsSendOutcome::Flushed);
+                    let _ = tx_result.send(outcome);
+                    if !flushed {
+                        break;
+                    }
+                }
+                Ok(IdleEvent::KeepaliveTick) => {
+                    let timeout = websocket_keepalive_timeout();
+                    if self.last_inbound.elapsed() >= timeout {
+                        let _ = self.messages.send(Err(WsError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "websocket keepalive timeout: no frames from server",
+                        ))));
+                        break;
+                    }
+                    let remaining = timeout.saturating_sub(self.last_inbound.elapsed());
+                    match tokio::time::timeout(remaining, self.send_ping()).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(WsError::ConnectionClosed)) => break,
+                        Ok(Err(error)) => {
+                            let _ = self.messages.send(Err(error));
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = self.messages.send(Err(WsError::Io(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "websocket keepalive timeout: no frames from server",
+                            ))));
+                            break;
+                        }
+                    }
+                }
+                Ok(IdleEvent::Command(None)) | Err(WsError::ConnectionClosed) => break,
                 Err(error) => {
                     let _ = self.messages.send(Err(error));
                     break;
                 }
-            };
-            let send = self.send_frames(request.text, deadline);
-            // Tungstenite traces frame payloads from inside this future.
-            let outcome = if request.private {
-                send.with_subscriber(tracing::Dispatch::none()).await
-            } else {
-                send.await
-            };
-            let flushed = matches!(outcome, WsSendOutcome::Flushed);
-            let _ = tx_result.send(outcome);
-            if !flushed {
-                break;
             }
         }
     }
@@ -1390,6 +1482,106 @@ mod tests {
     use serde_json::value::to_raw_value;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    static KEEPALIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct KeepaliveTimeoutResetGuard;
+
+    impl Drop for KeepaliveTimeoutResetGuard {
+        fn drop(&mut self) {
+            set_websocket_keepalive_timeout_ms(/*timeout_ms*/ None);
+        }
+    }
+
+    struct KeepaliveTestAuth;
+
+    impl crate::auth::AuthProvider for KeepaliveTestAuth {
+        fn add_auth_headers(&self, _headers: &mut HeaderMap) -> Result<(), crate::auth::AuthError> {
+            Ok(())
+        }
+    }
+
+    async fn assert_keepalive_timeout(timeout_ms: Option<NonZeroU64>, expected_seconds: u64) {
+        let _lock = KEEPALIVE_TEST_LOCK.lock().await;
+        let _reset = KeepaliveTimeoutResetGuard;
+        set_websocket_keepalive_timeout_ms(timeout_ms);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock websocket");
+        let address = listener.local_addr().expect("mock websocket address");
+        let provider = Provider {
+            name: "keepalive-test".to_string(),
+            base_url: format!("http://{address}"),
+            query_params: None,
+            headers: HeaderMap::new(),
+            retry: crate::RetryConfig {
+                max_attempts: 0,
+                base_delay: Duration::ZERO,
+                retry_429: false,
+                retry_5xx: false,
+                retry_transport: false,
+            },
+            stream_idle_timeout: Duration::from_secs(300),
+        };
+        let client = ResponsesWebsocketClient::new(provider, Arc::new(KeepaliveTestAuth));
+        let factory =
+            HttpClientFactory::new(codex_http_client::OutboundProxyPolicy::ReqwestDefault);
+        let connect = client.connect(
+            &factory,
+            HeaderMap::new(),
+            HeaderMap::new(),
+            /*turn_state*/ None,
+            /*telemetry*/ None,
+        );
+        let accept = async {
+            let (socket, _) = listener.accept().await.expect("accept mock websocket");
+            tokio_tungstenite::accept_async_with_config(socket, Some(websocket_config()))
+                .await
+                .expect("mock websocket handshake")
+        };
+        let (connection, server) = tokio::join!(connect, accept);
+        let connection = connection.expect("client websocket handshake");
+
+        // Let the pump task start its keepalive clock before time is frozen.
+        tokio::task::yield_now().await;
+        // Keep the peer open without reading, so it never replies to client pings.
+        tokio::time::pause();
+        for _ in 1..expected_seconds / 10 {
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                !connection.is_closed().await,
+                "closed before configured timeout"
+            );
+        }
+        // Timer deadlines round up to the next millisecond.
+        tokio::time::advance(Duration::from_secs(10) + Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            connection.is_closed().await,
+            "unresponsive peer did not time out"
+        );
+        let mut stream = connection.stream.lock().await;
+        let error = stream
+            .as_mut()
+            .expect("websocket stream")
+            .next()
+            .await
+            .expect("keepalive error")
+            .expect_err("unresponsive peer should fail");
+        assert_matches::assert_matches!(error, WsError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut);
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn websocket_keepalive_defaults_to_one_minute() {
+        assert_keepalive_timeout(/*timeout_ms*/ None, /*expected_seconds*/ 60).await;
+    }
+
+    #[tokio::test]
+    async fn websocket_keepalive_uses_configured_timeout() {
+        assert_keepalive_timeout(NonZeroU64::new(20_000), /*expected_seconds*/ 20).await;
+    }
 
     #[test]
     fn direct_serialization_preserves_websocket_request_payload() {
