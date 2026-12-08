@@ -1,0 +1,523 @@
+#!/bin/bash
+# codex-fork
+# Build, install, and switch to the patched Codex from ~/projects/codex.
+#
+# The fork (branch ws-keepalive, pushed to ejarmand/codex) pings Responses
+# websockets so quiet streams don't die on this machine's IPv6 route. The
+# stock standalone install stays in ~/.codex/packages/standalone untouched.
+#
+# The machine with the checkout builds (codex-fork build); any other x86_64
+# Linux machine only needs this script and curl to pull the published builds:
+#   codex-fork update && codex-fork use
+#
+# Usage:
+#   codex-fork status            Fork, stock, and latest release versions
+#   codex-fork check             Quiet unless there's something to build or
+#                                install (for hooks)
+#   codex-fork update            Install the latest fork release if it's newer
+#   codex-fork build [version]   Rebase onto rust-v<version> (default: latest
+#                                release), push, let GitHub Actions build it
+#                                (fork-release.yml), then install the release
+#   codex-fork build-local [v]   Same, but compile here (75-105 min)
+#   codex-fork install [version] Download and install the fork-v<version> release
+#   codex-fork log               Follow the current or last build log
+#   codex-fork use               Make the fork the machine-wide codex
+#   codex-fork unuse             Go back to the stock standalone codex
+#   codex-fork daemon            Run the background app-server daemon on the
+#                                installed fork build (pinned until
+#                                `codex app-server daemon update`). Every
+#                                install does this too, restarting the daemon.
+
+# --- Constants ---
+
+REPO="${CODEX_FORK_REPO:-$HOME/projects/codex}"
+BRANCH="ws-keepalive"
+FORK_REPO="ejarmand/codex"
+ASSET="codex-fork-x86_64-linux.tar.gz"
+PREFIX="$HOME/.local/opt/codex-fork"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/codex-fork"
+LOG="$STATE_DIR/build.log"
+LINK="$HOME/.local/bin/codex"
+STOCK="$HOME/.codex/packages/standalone/current/bin/codex"
+CONFIG="${CODEX_HOME:-$HOME/.codex}/config.toml"
+DAEMON_CURRENT="${CODEX_HOME:-$HOME/.codex}/packages/app-server-daemon/current"
+UNIT="codex-fork-build"
+# The compiler overflows its stack in an LLVM pass on codex-exec and
+# codex-app-server without this.
+export RUST_MIN_STACK=67108864
+
+# --- Functions ---
+
+die() {
+  echo "codex-fork: $*" >&2
+  exit 1
+}
+
+notify() {
+  command -v notify-send >/dev/null && notify-send -a codex-fork "Codex fork" "$1"
+  echo "$1"
+}
+
+# Plain curl so machines without gh can check too. Retry with backoff (1s, 2s,
+# 4s) so a dropped connection or a GitHub hiccup doesn't read as "no release";
+# a retried partial download can repeat output, so keep only the first tag.
+# GitHub sometimes sends the JSON pretty-printed and sometimes on one line.
+latest_tag() {
+  curl -fsSL --retry 3 --retry-all-errors --connect-timeout 10 --max-time 20 \
+    "https://api.github.com/repos/$1/releases/latest" 2>/dev/null |
+    grep -o '"tag_name": *"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/'
+}
+
+latest_release() {
+  latest_tag openai/codex | sed 's/^rust-v//'
+}
+
+latest_fork_release() {
+  latest_tag "$FORK_REPO" | sed 's/^fork-v//'
+}
+
+# Only the machine with the checkout builds; the rest pull releases.
+is_builder() {
+  [[ -d "$REPO/.git" ]]
+}
+
+installed_version() {
+  cat "$PREFIX/current/VERSION" 2>/dev/null
+}
+
+branch_base() {
+  local ref=${1:-$BRANCH}
+  git -C "$REPO" describe --tags --abbrev=0 --match 'rust-v*' "$ref" 2>/dev/null | sed 's/^rust-v//'
+}
+
+# Compare two version strings (e.g. 0.169.0 vs 0.170.0, or prereleases).
+# Prints -1 if $1 < $2, 0 if equal, 1 if $1 > $2.
+version_cmp() {
+  local a=$1 b=$2
+  [[ "$a" == "$b" ]] && {
+    echo 0
+    return
+  }
+  local base_a=${a%%-*} base_b=${b%%-*}
+  local pre_a="" pre_b=""
+  [[ "$a" == *-* ]] && pre_a=${a#*-}
+  [[ "$b" == *-* ]] && pre_b=${b#*-}
+
+  local IFS=.
+  local -a pa pb
+  read -r -a pa <<< "$base_a"
+  read -r -a pb <<< "$base_b"
+  local max=${#pa[@]}
+  ((${#pb[@]} > max)) && max=${#pb[@]}
+  local i va vb
+  for ((i = 0; i < max; i++)); do
+    va=${pa[i]:-0}
+    vb=${pb[i]:-0}
+    if [[ "$va" =~ ^[0-9]+$ && "$vb" =~ ^[0-9]+$ ]]; then
+      if ((10#$va < 10#$vb)); then
+        echo -1
+        return
+      fi
+      if ((10#$va > 10#$vb)); then
+        echo 1
+        return
+      fi
+    else
+      if [[ "$va" < "$vb" ]]; then
+        echo -1
+        return
+      fi
+      if [[ "$va" > "$vb" ]]; then
+        echo 1
+        return
+      fi
+    fi
+  done
+
+  if [[ -z "$pre_a" && -n "$pre_b" ]]; then
+    echo 1
+    return
+  fi
+  if [[ -n "$pre_a" && -z "$pre_b" ]]; then
+    echo -1
+    return
+  fi
+
+  read -r -a pa <<< "$pre_a"
+  read -r -a pb <<< "$pre_b"
+  max=${#pa[@]}
+  ((${#pb[@]} > max)) && max=${#pb[@]}
+  for ((i = 0; i < max; i++)); do
+    va=${pa[i]:-}
+    vb=${pb[i]:-}
+    if [[ -z "$va" && -n "$vb" ]]; then
+      echo -1
+      return
+    fi
+    if [[ -n "$va" && -z "$vb" ]]; then
+      echo 1
+      return
+    fi
+    if [[ "$va" =~ ^[0-9]+$ && "$vb" =~ ^[0-9]+$ ]]; then
+      if ((10#$va < 10#$vb)); then
+        echo -1
+        return
+      fi
+      if ((10#$va > 10#$vb)); then
+        echo 1
+        return
+      fi
+    else
+      if [[ "$va" < "$vb" ]]; then
+        echo -1
+        return
+      fi
+      if [[ "$va" > "$vb" ]]; then
+        echo 1
+        return
+      fi
+    fi
+  done
+  echo 0
+}
+
+# Fork binaries are websocket with client pings; stock Codex does better over
+# SSE here. Keep config.toml's top-level model_provider matching the binary.
+set_transport() {
+  python3 - "$CONFIG" "$1" <<'EOF'
+import os, re, sys
+path, mode = sys.argv[1], sys.argv[2]
+try:
+    text = open(path).read()
+except FileNotFoundError:
+    text = ""
+head, sep, tail = text.partition("\n[")
+lines = [l for l in head.split("\n")
+         if not re.match(r'\s*(model_provider|check_for_update_on_startup)\s*=', l)
+         and "codex-fork:" not in l
+         and not l.startswith("# Plain HTTP streaming instead of a websocket")]
+while lines and not lines[-1].strip():
+    lines.pop()
+# Only machines whose config defines the SSE provider get switched to it.
+if mode == "stock" and "[model_providers.openai-sse]" in text:
+    lines += ["# codex-fork: stock Codex streams over SSE (see [model_providers.openai-sse]).",
+              'model_provider = "openai-sse"']
+elif mode == "fork":
+    lines += ["# codex-fork: the fork updates through codex-fork, not the stock updater.",
+              "check_for_update_on_startup = false"]
+head = "\n".join(lines).rstrip("\n") + "\n"
+os.makedirs(os.path.dirname(path), exist_ok=True)
+open(path, "w").write(head + ("\n[" + tail if sep else ""))
+EOF
+}
+
+current_target() {
+  readlink "$LINK" 2>/dev/null
+}
+
+cmd_status() {
+  local latest fork_latest stock_version
+  latest=$(latest_release)
+  fork_latest=$(latest_fork_release)
+  stock_version=$("$STOCK" --version 2>/dev/null | awk '{print $2}')
+  echo "codex on PATH:    $(current_target || echo "$LINK missing")"
+  echo "fork installed:   $(installed_version || echo none)"
+  echo "fork release:     ${fork_latest:-unknown (GitHub lookup failed)}"
+  is_builder && echo "fork branch base: $(branch_base)"
+  echo "stock standalone: ${stock_version:-missing}"
+  echo "latest release:   ${latest:-unknown (GitHub lookup failed)}"
+  if systemctl --user is-active --quiet "$UNIT"; then
+    echo "build:            running (codex-fork log)"
+  fi
+}
+
+cmd_check() {
+  local latest fork_latest installed
+  latest=$(latest_release)
+  fork_latest=$(latest_fork_release)
+  installed=$(installed_version)
+  if is_builder && [[ -n "$latest" && "$latest" != "$fork_latest" ]]; then
+    notify "Codex $latest is out; the fork is on ${fork_latest:-nothing}. Run: codex-fork build"
+  elif [[ -n "$fork_latest" && "$fork_latest" != "$installed" ]]; then
+    notify "Codex fork $fork_latest is out; this machine has ${installed:-nothing}. Run: codex-fork update"
+  fi
+}
+
+cmd_update() {
+  local fork_latest
+  fork_latest=$(latest_fork_release)
+  [[ -z "$fork_latest" ]] && die "couldn't look up the latest fork release"
+  if [[ "$fork_latest" == "$(installed_version)" ]]; then
+    echo "Codex fork $fork_latest is already installed."
+    return
+  fi
+  install_release "$fork_latest"
+}
+
+# Recreate the branch on the new tag and apply the fork's net diff as one commit.
+rebase_onto() {
+  local version=$1 base old_head commit_count non_merge_count patch_commit summary msg
+  base=$(branch_base "$BRANCH")
+  [[ -n "$base" ]] || die "can't determine rust-v* base tag for $BRANCH"
+  [[ "$base" == "$version" ]] && return 0
+  git -C "$REPO" fetch --depth 1 upstream tag "rust-v$version" || die "can't fetch rust-v$version"
+  old_head=$(git -C "$REPO" rev-parse "$BRANCH")
+  commit_count=$(git -C "$REPO" rev-list --count "rust-v$base..$old_head")
+  non_merge_count=$(git -C "$REPO" rev-list --count --no-merges "rust-v$base..$old_head")
+
+  if [[ "$commit_count" -eq 0 ]] ||
+    [[ "$(git -C "$REPO" rev-parse "rust-v$base^{tree}")" == "$(git -C "$REPO" rev-parse "$old_head^{tree}")" ]]; then
+    git -C "$REPO" checkout -q -B "$BRANCH" "rust-v$version" || die "checkout failed"
+    return 0
+  fi
+
+  if [[ "$commit_count" -eq 1 && "$non_merge_count" -eq 1 ]]; then
+    patch_commit=$old_head
+  else
+    summary=$(git -C "$REPO" log --reverse --no-merges --format='- %s' "rust-v$base..$old_head")
+    msg=$(printf 'Apply fork changes onto rust-v%s\n\nSquashed from rust-v%s..%s:\n%s\n' \
+      "$version" "$base" "${old_head:0:8}" "$summary")
+    patch_commit=$(git -C "$REPO" commit-tree "$old_head^{tree}" -p "rust-v$base^{commit}" -m "$msg") ||
+      die "failed to build net diff commit"
+  fi
+
+  git -C "$REPO" checkout -q -B "$BRANCH" "rust-v$version" || die "checkout failed"
+  if ! git -C "$REPO" cherry-pick "$patch_commit"; then
+    git -C "$REPO" cherry-pick --abort
+    git -C "$REPO" checkout -q -B "$BRANCH" "$old_head"
+    die "the patch conflicts with rust-v$version; resolve it by hand in $REPO"
+  fi
+}
+
+# Unpack the official package for the same version into $2 (the layout the
+# daemon installs from), keeping its unpatched helpers. Mirrors the Package
+# step of fork-release.yml.
+fetch_package() {
+  local version=$1 dest=$2
+  mkdir -p "$dest" &&
+    curl -fsSL "https://github.com/openai/codex/releases/download/rust-v$version/codex-package-x86_64-unknown-linux-musl.tar.gz" |
+    tar -xz -C "$dest" &&
+    python3 - "$dest/codex-package.json" <<'EOF'
+import json, sys
+# This build links glibc, and the daemon only accepts a package whose target
+# matches the running binary's.
+path = sys.argv[1]
+manifest = json.load(open(path))
+manifest["target"] = "x86_64-unknown-linux-gnu"
+open(path, "w").write(json.dumps(manifest, indent=2) + "\n")
+EOF
+}
+
+# Returns 0 if local $BRANCH has no unpushed commits relative to its base tag
+# or any prior tip of origin/$BRANCH (including $2 captured before fetch).
+local_synced_with_origin() {
+  local local_base=$1 pre_fetch_origin=$2 tip
+  if [[ $(git -C "$REPO" rev-list --count "rust-v$local_base..$BRANCH") -eq 0 ]]; then
+    return 0
+  fi
+  if [[ -n "$pre_fetch_origin" ]] &&
+    git -C "$REPO" merge-base --is-ancestor "$BRANCH" "$pre_fetch_origin" 2>/dev/null; then
+    return 0
+  fi
+  while read -r tip; do
+    [[ -z "$tip" ]] && continue
+    if git -C "$REPO" merge-base --is-ancestor "$BRANCH" "$tip" 2>/dev/null; then
+      return 0
+    fi
+  done < <(git -C "$REPO" log -g --format=%H "refs/remotes/origin/$BRANCH" 2>/dev/null)
+  return 1
+}
+
+prepare_branch() {
+  local version=$1 pre_fetch_origin local_base origin_base cmp
+  [[ -z "$version" ]] && die "no version given and the latest release lookup failed"
+  # Builds stamp the release version into Cargo.lock; drop that before switching.
+  if git -C "$REPO" ls-files --error-unmatch codex-rs/Cargo.lock >/dev/null 2>&1; then
+    git -C "$REPO" checkout -q -- codex-rs/Cargo.lock
+  fi
+  git -C "$REPO" checkout -q "$BRANCH" || die "can't check out $BRANCH"
+  pre_fetch_origin=$(git -C "$REPO" rev-parse --verify -q "refs/remotes/origin/$BRANCH" 2>/dev/null || true)
+  # PRs merged on GitHub land only on origin; pick them up so the rebase keeps them.
+  # Explicit refspec updates the remote-tracking branch and auto-follows tags.
+  git -C "$REPO" fetch -q origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" ||
+    die "can't fetch $BRANCH from origin"
+  # Ensure the target upstream tag is present locally so branch_base can identify
+  # origin/$BRANCH even when origin doesn't mirror upstream rust-v* tags.
+  if ! git -C "$REPO" rev-parse --verify -q "refs/tags/rust-v$version" >/dev/null 2>&1; then
+    git -C "$REPO" fetch -q --depth 1 upstream tag "rust-v$version" 2>/dev/null || true
+  fi
+  local_base=$(branch_base "$BRANCH")
+  origin_base=$(branch_base "origin/$BRANCH")
+  [[ -n "$local_base" ]] || die "can't determine rust-v* base tag for local $BRANCH"
+  [[ -n "$origin_base" ]] || die "can't determine rust-v* base tag for origin/$BRANCH"
+  cmp=$(version_cmp "$local_base" "$origin_base")
+  if [[ "$cmp" -eq 0 ]]; then
+    git -C "$REPO" merge -q --ff-only "origin/$BRANCH" ||
+      die "$BRANCH has diverged from origin/$BRANCH; reconcile it by hand in $REPO"
+  elif [[ "$cmp" -gt 0 ]]; then
+    # Local was already rebased onto a newer upstream tag than origin; skip
+    # merging the older base so the build can push the rebased branch.
+    :
+  else
+    if ! local_synced_with_origin "$local_base" "$pre_fetch_origin"; then
+      die "$BRANCH has unpushed commits on rust-v$local_base while origin/$BRANCH is on rust-v$origin_base; reconcile it by hand in $REPO"
+    fi
+    if ! git -C "$REPO" diff --quiet || ! git -C "$REPO" diff --cached --quiet; then
+      die "$REPO has uncommitted changes; clean them before resetting $BRANCH to origin/$BRANCH"
+    fi
+    git -C "$REPO" checkout -q -B "$BRANCH" "origin/$BRANCH" ||
+      die "couldn't reset $BRANCH to origin/$BRANCH"
+  fi
+  rebase_onto "$version"
+}
+
+# Point current at a finished build and keep it plus the one before it.
+activate() {
+  local version=$1
+  ln -sfn "$version" "$PREFIX/current"
+  ls -1t "$PREFIX" | grep -vxE "current|$version" | tail -n +2 |
+    while read -r old; do rm -rf "${PREFIX:?}/$old"; done
+  if cmd_daemon; then
+    notify "Codex fork $version is installed."
+  else
+    notify "Codex fork $version is installed, but the daemon didn't switch to it. Run: codex-fork daemon"
+  fi
+}
+
+install_release() {
+  local version=${1:-$(latest_fork_release)} tmp
+  [[ -z "$version" ]] && die "couldn't look up the latest fork release; pass a version"
+  tmp=$(mktemp -d) || die "mktemp failed"
+  if ! curl -fsSL -o "$tmp/$ASSET" \
+    "https://github.com/$FORK_REPO/releases/download/fork-v$version/$ASSET"; then
+    rm -rf "$tmp"
+    die "no fork-v$version release on $FORK_REPO yet"
+  fi
+  rm -rf "${PREFIX:?}/$version"
+  mkdir -p "$PREFIX/$version"
+  tar -xzf "$tmp/$ASSET" -C "$PREFIX/$version" || die "couldn't unpack $ASSET"
+  rm -rf "$tmp"
+  activate "$version"
+}
+
+# Upstream's CI, release, and housekeeping workflows come along with each
+# rebase and only burn the fork's Actions minutes. Disabling them (rather than
+# deleting the files) survives rebases without conflicts.
+disable_upstream_workflows() {
+  gh workflow list -R "$FORK_REPO" --json id,path,state \
+    --jq '.[] | select(.state == "active" and .path != ".github/workflows/fork-release.yml") | .id' |
+    while read -r id; do gh workflow disable "$id" -R "$FORK_REPO"; done
+}
+
+# Push the rebased branch; fork-release.yml builds it and publishes fork-v<version>.
+ci_foreground() {
+  local version=$1 sha run
+  prepare_branch "$version"
+  git -C "$REPO" push -q --force-with-lease origin "$BRANCH" || die "couldn't push $BRANCH to origin"
+  disable_upstream_workflows
+  sha=$(git -C "$REPO" rev-parse "$BRANCH")
+  # An unchanged branch pushes nothing and starts no run; its release may exist.
+  if [[ $(gh release view "fork-v$version" -R "$FORK_REPO" --json targetCommitish --jq .targetCommitish 2>/dev/null) == "$sha" ]]; then
+    install_release "$version"
+    return
+  fi
+  # The workflow lives only on this branch, so `gh workflow run` can't start
+  # it; wait for the push-triggered run instead.
+  for _ in {1..12}; do
+    run=$(gh run list -R "$FORK_REPO" -c "$sha" -L 5 --json databaseId,workflowName \
+      --jq 'map(select(.workflowName == "fork-release"))[0].databaseId // empty' 2>/dev/null)
+    [[ -n "$run" ]] && break
+    sleep 10
+  done
+  [[ -n "$run" ]] || die "no fork-release run showed up for $sha"
+  echo "Watching https://github.com/$FORK_REPO/actions/runs/$run"
+  gh run watch "$run" -R "$FORK_REPO" --exit-status --interval 120 >/dev/null ||
+    { notify "CI build of $version failed; see https://github.com/$FORK_REPO/actions/runs/$run"; exit 1; }
+  install_release "$version"
+}
+
+build_foreground() {
+  local version=$1 dest
+  prepare_branch "$version"
+
+  echo "Building rust-v$version + $BRANCH"
+  (cd "$REPO/codex-rs" && PATH="$HOME/.cargo/bin:$PATH" \
+    cargo build --release --bin codex) ||
+    { notify "Build of $version failed; see codex-fork log"; exit 1; }
+
+  dest="$PREFIX/$version"
+  rm -rf "$dest"
+  fetch_package "$version" "$dest" || die "couldn't get the official $version package"
+  strip -o "$dest/bin/codex" "$REPO/codex-rs/target/release/codex" || die "install into $dest failed"
+  ln -sfn bin/codex "$dest/codex"
+  echo "$version" >"$dest/VERSION"
+
+  git -C "$REPO" push -q --force-with-lease origin "$BRANCH" ||
+    echo "warning: couldn't push $BRANCH to origin" >&2
+  activate "$version"
+}
+
+# $1 is the internal subcommand to run: _ci or _build.
+cmd_build() {
+  local mode=$1 version=${2:-$(latest_release)}
+  [[ -z "$version" ]] && die "couldn't look up the latest release; pass a version"
+  systemctl --user is-active --quiet "$UNIT" && die "a build is already running (codex-fork log)"
+  mkdir -p "$STATE_DIR"
+  # A transient unit so the long build survives closing the terminal.
+  systemd-run --user --quiet --collect --unit "$UNIT" \
+    --property=StandardOutput=truncate:"$LOG" \
+    "$0" "$mode" "$version" || die "couldn't start the build unit"
+  echo "Building Codex $version in the background. Follow: codex-fork log"
+}
+
+cmd_use() {
+  [[ -x "$PREFIX/current/codex" ]] || die "no fork build installed; run codex-fork update"
+  mkdir -p "$(dirname "$LINK")"
+  ln -sfn "$PREFIX/current/codex" "$LINK"
+  set_transport fork
+  echo "codex -> fork $(installed_version) (websocket with keepalive pings)"
+}
+
+cmd_unuse() {
+  [[ -x "$STOCK" ]] || die "stock Codex not found at $STOCK"
+  ln -sfn "$STOCK" "$LINK"
+  set_transport stock
+  echo "codex -> stock $("$STOCK" --version | awk '{print $2}') (SSE)"
+  echo "The daemon stays on its current package; run \`codex app-server daemon update\` to put it back on stock."
+}
+
+# Copy the installed fork package into the daemon's managed install and pin
+# it there. Restarts a running daemon, which may interrupt running work.
+# Machines that have never run the daemon are left alone.
+cmd_daemon() {
+  if [[ ! -e "$DAEMON_CURRENT" ]]; then
+    echo "No app-server daemon installed here; leaving it alone."
+    return 0
+  fi
+  if [[ ! -f "$PREFIX/current/codex-package.json" ]]; then
+    echo "codex-fork: the installed fork build isn't a full package; run codex-fork install" >&2
+    return 1
+  fi
+  "$PREFIX/current/bin/codex" app-server daemon update --from-cli --yes
+}
+
+# --- Script Body ---
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1:-status}" in
+    status) cmd_status ;;
+    check) cmd_check ;;
+    update) cmd_update ;;
+    build) cmd_build _ci "$2" ;;
+    build-local) cmd_build _build "$2" ;;
+    install) install_release "$2" ;;
+    _ci) ci_foreground "$2" ;;
+    _build) build_foreground "$2" ;;
+    log) tail -n 50 -F "$LOG" ;;
+    use) cmd_use ;;
+    unuse) cmd_unuse ;;
+    daemon) cmd_daemon ;;
+    -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;
+    *) die "unknown command '$1' (see codex-fork --help)" ;;
+  esac
+fi
